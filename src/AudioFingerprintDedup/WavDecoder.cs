@@ -4,12 +4,19 @@ namespace AudioFingerprintDedup;
 
 /// <summary>
 /// Pure managed RIFF/WAVE reader supporting 8/16/24/32-bit integer PCM and 32/64-bit IEEE float.
+/// Also reads RF64 and BW64 files (64-bit sizes from the ds64 chunk). The data chunk is converted block by block
+/// straight into the mono buffer, so memory stays close to the size of the decoded output.
 /// </summary>
 public sealed class WavDecoder : IPcmDecoder
 {
     private const ushort FormatPcm = 1;
     private const ushort FormatFloat = 3;
     private const ushort FormatExtensible = 0xFFFE;
+
+    // Chunk size written by RF64/BW64 writers (real size is in ds64) and by streaming encoders (size unknown).
+    private const uint SizeUnknown = 0xFFFFFFFF;
+    private const int BlockBytes = 64 * 1024;
+    private const int UnknownLengthCapacityFrames = 1 << 20;
 
     /// <inheritdoc />
     public bool CanDecode(string path) =>
@@ -23,13 +30,14 @@ public sealed class WavDecoder : IPcmDecoder
         using var reader = new BinaryReader(stream, System.Text.Encoding.ASCII, leaveOpen: true);
         Span<byte> tag = stackalloc byte[4];
 
-        if (!TryReadTag(reader, tag) || !tag.SequenceEqual("RIFF"u8))
+        if (!TryReadTag(stream, tag) ||
+            !(tag.SequenceEqual("RIFF"u8) || tag.SequenceEqual("RF64"u8) || tag.SequenceEqual("BW64"u8)))
         {
             throw new AudioFormatException("Not a RIFF file.");
         }
 
         reader.ReadUInt32();
-        if (!TryReadTag(reader, tag) || !tag.SequenceEqual("WAVE"u8))
+        if (!TryReadTag(stream, tag) || !tag.SequenceEqual("WAVE"u8))
         {
             throw new AudioFormatException("RIFF file is not WAVE.");
         }
@@ -38,9 +46,9 @@ public sealed class WavDecoder : IPcmDecoder
         int channels = 0;
         int sampleRate = 0;
         int bits = 0;
-        byte[]? data = null;
+        long? ds64DataSize = null;
 
-        while (TryReadTag(reader, tag))
+        while (TryReadTag(stream, tag))
         {
             var size = reader.ReadUInt32();
             if (tag.SequenceEqual("fmt "u8))
@@ -65,24 +73,37 @@ public sealed class WavDecoder : IPcmDecoder
                     format = BinaryPrimitives.ReadUInt16LittleEndian(fmt.AsSpan(24));
                 }
             }
+            else if (tag.SequenceEqual("ds64"u8))
+            {
+                var ds64 = ReadExact(reader, size);
+                if (ds64.Length < 16)
+                {
+                    throw new AudioFormatException("ds64 chunk too short.");
+                }
+
+                // riffSize (8 bytes) comes first; dataSize follows at offset 8.
+                var dataSize = BinaryPrimitives.ReadUInt64LittleEndian(ds64.AsSpan(8));
+                ds64DataSize = (long)Math.Min(dataSize, long.MaxValue);
+            }
             else if (tag.SequenceEqual("data"u8))
             {
-                var available = stream.CanSeek ? stream.Length - stream.Position : size;
-                data = ReadExact(reader, (uint)Math.Min(size, available));
+                if (channels <= 0 || sampleRate <= 0)
+                {
+                    throw new AudioFormatException("Missing or invalid fmt chunk.");
+                }
+
+                ValidateSampleFormat(format, bits);
+                var declared = size != SizeUnknown ? size : (ds64DataSize ?? -1);
+                return ReadData(stream, declared, channels, sampleRate, format, bits);
             }
             else
             {
                 Skip(reader, size);
             }
 
-            if ((size & 1) == 1 && stream.Position < (stream.CanSeek ? stream.Length : long.MaxValue))
+            if ((size & 1) == 1 && (!stream.CanSeek || stream.Position < stream.Length))
             {
-                reader.ReadByte();
-            }
-
-            if (data is not null && channels > 0)
-            {
-                break;
+                stream.ReadByte();
             }
         }
 
@@ -91,26 +112,93 @@ public sealed class WavDecoder : IPcmDecoder
             throw new AudioFormatException("Missing or invalid fmt chunk.");
         }
 
-        if (data is null)
-        {
-            throw new AudioFormatException("Missing data chunk.");
-        }
-
-        var interleaved = ConvertSamples(data, format, bits);
-        return new PcmAudio(PcmAudio.Downmix(interleaved, channels), sampleRate, channels);
+        throw new AudioFormatException("Missing data chunk.");
     }
 
-    private static float[] ConvertSamples(byte[] data, ushort format, int bits)
+    /// <summary>
+    /// Reads the data chunk in blocks and writes the mono samples. A declared size of -1 means unknown,
+    /// and so does any size larger than the stream: both read to end of stream. A trailing partial frame is dropped.
+    /// </summary>
+    private static PcmAudio ReadData(Stream stream, long declaredBytes, int channels, int sampleRate, ushort format, int bits)
     {
         var bytesPerSample = bits / 8;
-        if (bytesPerSample == 0 || bits % 8 != 0)
+        var frameBytes = channels * bytesPerSample;
+        var bytes = new byte[Math.Max(BlockBytes, frameBytes)];
+        var scratch = new float[bytes.Length / bytesPerSample];
+        var mono = new float[InitialCapacityFrames(stream, declaredBytes, frameBytes)];
+        var limit = declaredBytes >= 0 ? declaredBytes : long.MaxValue;
+        long consumed = 0;
+        var frames = 0;
+        var carry = 0;
+
+        while (consumed < limit)
+        {
+            var want = (int)Math.Min(bytes.Length - carry, limit - consumed);
+            var read = stream.ReadAtLeast(bytes.AsSpan(carry, want), want, throwOnEndOfStream: false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            consumed += read;
+            var filled = carry + read;
+            var whole = filled - (filled % frameBytes);
+            var blockFrames = whole / frameBytes;
+
+            ConvertBlock(bytes.AsSpan(0, whole), format, bits, scratch);
+            if (frames + blockFrames > mono.Length)
+            {
+                Array.Resize(ref mono, (int)Math.Min(Math.Max(2L * mono.Length, frames + blockFrames), Array.MaxLength));
+            }
+
+            DownmixInto(scratch.AsSpan(0, whole / bytesPerSample), channels, mono.AsSpan(frames, blockFrames));
+            frames += blockFrames;
+
+            carry = filled - whole;
+            bytes.AsSpan(whole, carry).CopyTo(bytes);
+        }
+
+        if (frames != mono.Length)
+        {
+            Array.Resize(ref mono, frames);
+        }
+
+        return new PcmAudio(mono, sampleRate, channels);
+    }
+
+    private static int InitialCapacityFrames(Stream stream, long declaredBytes, int frameBytes)
+    {
+        if (!stream.CanSeek)
+        {
+            return declaredBytes >= 0
+                ? (int)Math.Min(declaredBytes / frameBytes, UnknownLengthCapacityFrames)
+                : UnknownLengthCapacityFrames;
+        }
+
+        // A seekable stream bounds the data size, so the buffer is usually allocated exactly once.
+        var remaining = Math.Max(0, stream.Length - stream.Position);
+        var expected = declaredBytes >= 0 ? Math.Min(declaredBytes, remaining) : remaining;
+        return (int)Math.Min(expected / frameBytes, Array.MaxLength);
+    }
+
+    private static void ValidateSampleFormat(ushort format, int bits)
+    {
+        if (bits <= 0 || bits % 8 != 0)
         {
             throw new AudioFormatException($"Unsupported bit depth {bits}.");
         }
 
-        var count = data.Length / bytesPerSample;
-        var result = new float[count];
-        var span = data.AsSpan();
+        var supported = (format, bits) is (FormatPcm, 8 or 16 or 24 or 32) or (FormatFloat, 32 or 64);
+        if (!supported)
+        {
+            throw new AudioFormatException($"Unsupported WAVE format {format} with {bits} bits.");
+        }
+    }
+
+    private static void ConvertBlock(ReadOnlySpan<byte> span, ushort format, int bits, Span<float> result)
+    {
+        var bytesPerSample = bits / 8;
+        var count = span.Length / bytesPerSample;
 
         switch (format, bits)
         {
@@ -161,11 +249,29 @@ public sealed class WavDecoder : IPcmDecoder
             default:
                 throw new AudioFormatException($"Unsupported WAVE format {format} with {bits} bits.");
         }
-
-        return result;
     }
 
-    private static bool TryReadTag(BinaryReader reader, Span<byte> tag) => reader.Read(tag) == 4;
+    private static void DownmixInto(ReadOnlySpan<float> interleaved, int channels, Span<float> mono)
+    {
+        if (channels == 1)
+        {
+            interleaved.CopyTo(mono);
+            return;
+        }
+
+        for (var i = 0; i < mono.Length; i++)
+        {
+            float sum = 0;
+            for (var c = 0; c < channels; c++)
+            {
+                sum += interleaved[(i * channels) + c];
+            }
+
+            mono[i] = sum / channels;
+        }
+    }
+
+    private static bool TryReadTag(Stream stream, Span<byte> tag) => stream.ReadAtLeast(tag, 4, throwOnEndOfStream: false) == 4;
 
     private static byte[] ReadExact(BinaryReader reader, uint size)
     {

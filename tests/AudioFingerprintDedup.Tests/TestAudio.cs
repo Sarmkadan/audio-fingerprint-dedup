@@ -146,7 +146,14 @@ internal static class TestAudio
         return WavContainer(1, 1, rate, 8, data);
     }
 
-    public static byte[] WavContainer(ushort format, int channels, int rate, int bits, byte[] data, byte[]? extraChunk = null)
+    /// <summary>Bytes 2-15 of the KSDATAFORMAT_SUBTYPE_PCM/IEEE_FLOAT GUIDs ({xxxxxxxx-0000-0010-8000-00AA00389B71}).</summary>
+    private static readonly byte[] SubFormatTail = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+
+    /// <summary>
+    /// Builds a RIFF file. With <paramref name="extensible"/> the fmt chunk is the 40-byte WAVE_FORMAT_EXTENSIBLE
+    /// layout, and <paramref name="format"/> becomes the SubFormat tag.
+    /// </summary>
+    public static byte[] WavContainer(ushort format, int channels, int rate, int bits, byte[] data, byte[]? extraChunk = null, bool extensible = false)
     {
         using var ms = new MemoryStream();
         using var w = new BinaryWriter(ms, Encoding.ASCII);
@@ -159,13 +166,22 @@ internal static class TestAudio
         }
 
         w.Write("fmt "u8);
-        w.Write(16);
-        w.Write(format);
+        w.Write(extensible ? 40 : 16);
+        w.Write(extensible ? (ushort)0xFFFE : format);
         w.Write((ushort)channels);
         w.Write(rate);
         w.Write(rate * channels * bits / 8);
         w.Write((ushort)(channels * bits / 8));
         w.Write((ushort)bits);
+        if (extensible)
+        {
+            w.Write((ushort)22);
+            w.Write((ushort)bits);
+            w.Write(channels == 1 ? 0x4 : 0x3);
+            w.Write(format);
+            w.Write(SubFormatTail);
+        }
+
         w.Write("data"u8);
         w.Write(data.Length);
         w.Write(data);
@@ -176,4 +192,41 @@ internal static class TestAudio
     }
 
     public static PcmAudio Decode(byte[] wav) => new WavDecoder().Decode(new MemoryStream(wav));
+
+    /// <summary>Decodes through a stream that reports CanSeek = false when <paramref name="seekable"/> is false.</summary>
+    public static PcmAudio Decode(byte[] wav, bool seekable)
+    {
+        Stream stream = new MemoryStream(wav);
+        return new WavDecoder().Decode(seekable ? stream : new ForwardOnlyStream(stream));
+    }
+
+    /// <summary>A read-only stream that reports CanSeek = false, like a pipe.</summary>
+    private sealed class ForwardOnlyStream(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }
