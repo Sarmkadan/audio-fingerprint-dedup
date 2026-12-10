@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AudioFingerprintDedup/AudioFingerprintDedup.csproj" />
+    <Project Path="src/AudioFingerprintDedup.Cli/AudioFingerprintDedup.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AudioFingerprintDedup.Tests/AudioFingerprintDedup.Tests.csproj" />
+  </Folder>
+</Solution>

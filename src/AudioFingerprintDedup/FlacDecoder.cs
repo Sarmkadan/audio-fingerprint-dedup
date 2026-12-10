@@ -1,0 +1,419 @@
+namespace AudioFingerprintDedup;
+
+/// <summary>
+/// Pure managed FLAC decoder (CONSTANT, VERBATIM, FIXED and LPC subframes, all stereo decorrelation modes).
+/// </summary>
+public sealed class FlacDecoder : IPcmDecoder
+{
+    /// <inheritdoc />
+    public bool CanDecode(string path) => path.EndsWith(".flac", StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public PcmAudio Decode(Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        var data = buffer.ToArray();
+
+        if (data.Length < 8 || data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C')
+        {
+            throw new AudioFormatException("Not a FLAC stream.");
+        }
+
+        var info = ReadMetadata(data, out var position);
+        var reader = new FlacBitReader(data, position);
+        var output = new List<float>(info.TotalSamples > 0 ? (int)Math.Min(info.TotalSamples, int.MaxValue / 2) : 1 << 16);
+        var frames = 0;
+
+        while (FindSync(data, reader))
+        {
+            var frameStart = reader.BytePosition;
+            FrameHeader header;
+            try
+            {
+                header = ReadFrameHeader(reader, info, data, frameStart);
+            }
+            catch (AudioFormatException) when (frames > 0)
+            {
+                reader.SeekToByte(frameStart + 1);
+                continue;
+            }
+
+            var channels = DecodeFrame(reader, header);
+            reader.AlignToByte();
+            reader.ReadBits(16);
+            frames++;
+
+            var frameScale = 1.0f / (1L << (header.BitsPerSample - 1));
+            for (var i = 0; i < header.BlockSize; i++)
+            {
+                float sum = 0;
+                for (var c = 0; c < channels.Length; c++)
+                {
+                    sum += channels[c][i];
+                }
+
+                output.Add(sum / channels.Length * frameScale);
+            }
+
+            if (info.TotalSamples > 0 && output.Count >= info.TotalSamples)
+            {
+                break;
+            }
+        }
+
+        if (frames == 0 && info.TotalSamples > 0)
+        {
+            throw new AudioFormatException("FLAC stream contains no decodable frames.");
+        }
+
+        var samples = output.ToArray();
+        if (info.TotalSamples > 0 && samples.Length > info.TotalSamples)
+        {
+            Array.Resize(ref samples, (int)info.TotalSamples);
+        }
+
+        return new PcmAudio(samples, info.SampleRate, info.Channels);
+    }
+
+    private static StreamInfo ReadMetadata(byte[] data, out int position)
+    {
+        position = 4;
+        StreamInfo? info = null;
+        var last = false;
+        while (!last)
+        {
+            if (position + 4 > data.Length)
+            {
+                throw new AudioFormatException("Truncated FLAC metadata.");
+            }
+
+            last = (data[position] & 0x80) != 0;
+            var type = data[position] & 0x7F;
+            var length = (data[position + 1] << 16) | (data[position + 2] << 8) | data[position + 3];
+            position += 4;
+            if (position + length > data.Length)
+            {
+                throw new AudioFormatException("Truncated FLAC metadata block.");
+            }
+
+            if (type == 0)
+            {
+                var r = new FlacBitReader(data, position);
+                r.ReadBits(16);
+                r.ReadBits(16);
+                r.ReadBits(24);
+                r.ReadBits(24);
+                var sampleRate = (int)r.ReadBits(20);
+                var channels = (int)r.ReadBits(3) + 1;
+                var bps = (int)r.ReadBits(5) + 1;
+                var total = ((long)r.ReadBits(4) << 32) | r.ReadBits(32);
+                info = new StreamInfo(sampleRate, channels, bps, total);
+            }
+
+            position += length;
+        }
+
+        return info ?? throw new AudioFormatException("FLAC stream has no STREAMINFO block.");
+    }
+
+    private static bool FindSync(byte[] data, FlacBitReader reader)
+    {
+        reader.AlignToByte();
+        for (var p = reader.BytePosition; p + 1 < data.Length; p++)
+        {
+            if (data[p] == 0xFF && (data[p + 1] & 0xFE) == 0xF8)
+            {
+                reader.SeekToByte(p);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static FrameHeader ReadFrameHeader(FlacBitReader reader, StreamInfo info, byte[] data, int frameStart)
+    {
+        reader.ReadBits(14);
+        reader.ReadBits(1);
+        reader.ReadBits(1);
+        var blockSizeCode = (int)reader.ReadBits(4);
+        var sampleRateCode = (int)reader.ReadBits(4);
+        var channelAssignment = (int)reader.ReadBits(4);
+        var sampleSizeCode = (int)reader.ReadBits(3);
+        reader.ReadBits(1);
+        reader.ReadUtf8Number();
+
+        var blockSize = blockSizeCode switch
+        {
+            1 => 192,
+            >= 2 and <= 5 => 576 << (blockSizeCode - 2),
+            6 => (int)reader.ReadBits(8) + 1,
+            7 => (int)reader.ReadBits(16) + 1,
+            >= 8 => 256 << (blockSizeCode - 8),
+            _ => throw new AudioFormatException("Reserved FLAC block size code."),
+        };
+
+        switch (sampleRateCode)
+        {
+            case 12:
+                reader.ReadBits(8);
+                break;
+            case 13:
+            case 14:
+                reader.ReadBits(16);
+                break;
+            case 15:
+                throw new AudioFormatException("Invalid FLAC sample rate code.");
+        }
+
+        var bps = sampleSizeCode switch
+        {
+            0 => info.BitsPerSample,
+            1 => 8,
+            2 => 12,
+            4 => 16,
+            5 => 20,
+            6 => 24,
+            7 => 32,
+            _ => throw new AudioFormatException("Reserved FLAC sample size code."),
+        };
+
+        if (channelAssignment > 10)
+        {
+            throw new AudioFormatException("Reserved FLAC channel assignment.");
+        }
+
+        var headerEnd = reader.BytePosition;
+        var crc = reader.ReadBits(8);
+        if (crc != Crc8(data.AsSpan(frameStart, headerEnd - frameStart)))
+        {
+            throw new AudioFormatException("FLAC frame header CRC mismatch.");
+        }
+
+        return new FrameHeader(blockSize, channelAssignment, bps);
+    }
+
+    private static long[][] DecodeFrame(FlacBitReader reader, FrameHeader header)
+    {
+        var assignment = header.ChannelAssignment;
+        var channelCount = assignment <= 7 ? assignment + 1 : 2;
+        var channels = new long[channelCount][];
+        for (var c = 0; c < channelCount; c++)
+        {
+            var bps = header.BitsPerSample;
+            if ((assignment == 8 && c == 1) || (assignment == 9 && c == 0) || (assignment == 10 && c == 1))
+            {
+                bps++;
+            }
+
+            channels[c] = DecodeSubframe(reader, header.BlockSize, bps);
+        }
+
+        var n = header.BlockSize;
+        switch (assignment)
+        {
+            case 8:
+                for (var i = 0; i < n; i++)
+                {
+                    channels[1][i] = channels[0][i] - channels[1][i];
+                }
+
+                break;
+            case 9:
+                for (var i = 0; i < n; i++)
+                {
+                    channels[0][i] += channels[1][i];
+                }
+
+                break;
+            case 10:
+                for (var i = 0; i < n; i++)
+                {
+                    var side = channels[1][i];
+                    var mid = (channels[0][i] << 1) | (side & 1);
+                    channels[0][i] = (mid + side) >> 1;
+                    channels[1][i] = (mid - side) >> 1;
+                }
+
+                break;
+        }
+
+        return channels;
+    }
+
+    private static long[] DecodeSubframe(FlacBitReader reader, int blockSize, int bps)
+    {
+        if (reader.ReadBits(1) != 0)
+        {
+            throw new AudioFormatException("FLAC subframe padding bit set.");
+        }
+
+        var type = (int)reader.ReadBits(6);
+        var wasted = 0;
+        if (reader.ReadBits(1) == 1)
+        {
+            wasted = (int)reader.ReadUnary() + 1;
+        }
+
+        bps -= wasted;
+        var samples = new long[blockSize];
+
+        if (type == 0)
+        {
+            var value = reader.ReadSigned(bps);
+            Array.Fill(samples, value);
+        }
+        else if (type == 1)
+        {
+            for (var i = 0; i < blockSize; i++)
+            {
+                samples[i] = reader.ReadSigned(bps);
+            }
+        }
+        else if (type is >= 8 and <= 12)
+        {
+            var order = type & 7;
+            ReadWarmup(reader, samples, order, bps);
+            ReadResidual(reader, samples, blockSize, order);
+            RestoreFixed(samples, order);
+        }
+        else if (type >= 32)
+        {
+            var order = (type & 31) + 1;
+            ReadWarmup(reader, samples, order, bps);
+            var precision = (int)reader.ReadBits(4) + 1;
+            if (precision == 16)
+            {
+                throw new AudioFormatException("Invalid FLAC LPC precision.");
+            }
+
+            var shift = reader.ReadSigned(5);
+            if (shift < 0)
+            {
+                throw new AudioFormatException("Negative FLAC LPC shift.");
+            }
+
+            var coefs = new long[order];
+            for (var i = 0; i < order; i++)
+            {
+                coefs[i] = reader.ReadSigned(precision);
+            }
+
+            ReadResidual(reader, samples, blockSize, order);
+            for (var i = order; i < blockSize; i++)
+            {
+                long sum = 0;
+                for (var j = 0; j < order; j++)
+                {
+                    sum += coefs[j] * samples[i - 1 - j];
+                }
+
+                samples[i] += sum >> shift;
+            }
+        }
+        else
+        {
+            throw new AudioFormatException($"Reserved FLAC subframe type {type}.");
+        }
+
+        if (wasted > 0)
+        {
+            for (var i = 0; i < blockSize; i++)
+            {
+                samples[i] <<= wasted;
+            }
+        }
+
+        return samples;
+    }
+
+    private static void ReadWarmup(FlacBitReader reader, long[] samples, int order, int bps)
+    {
+        if (order > samples.Length)
+        {
+            throw new AudioFormatException("FLAC predictor order exceeds block size.");
+        }
+
+        for (var i = 0; i < order; i++)
+        {
+            samples[i] = reader.ReadSigned(bps);
+        }
+    }
+
+    private static void ReadResidual(FlacBitReader reader, long[] samples, int blockSize, int order)
+    {
+        var method = (int)reader.ReadBits(2);
+        if (method > 1)
+        {
+            throw new AudioFormatException("Reserved FLAC residual coding method.");
+        }
+
+        var paramBits = method == 0 ? 4 : 5;
+        var escape = method == 0 ? 15 : 31;
+        var partitionOrder = (int)reader.ReadBits(4);
+        var partitions = 1 << partitionOrder;
+        var perPartition = blockSize >> partitionOrder;
+        if (perPartition < order)
+        {
+            throw new AudioFormatException("Invalid FLAC partition order.");
+        }
+
+        var index = order;
+        for (var p = 0; p < partitions; p++)
+        {
+            var count = p == 0 ? perPartition - order : perPartition;
+            var parameter = (int)reader.ReadBits(paramBits);
+            if (parameter == escape)
+            {
+                var rawBits = (int)reader.ReadBits(5);
+                for (var i = 0; i < count; i++)
+                {
+                    samples[index++] = reader.ReadSigned(rawBits);
+                }
+            }
+            else
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    samples[index++] = reader.ReadRice(parameter);
+                }
+            }
+        }
+    }
+
+    private static void RestoreFixed(long[] s, int order)
+    {
+        for (var i = order; i < s.Length; i++)
+        {
+            s[i] += order switch
+            {
+                0 => 0,
+                1 => s[i - 1],
+                2 => (2 * s[i - 1]) - s[i - 2],
+                3 => (3 * s[i - 1]) - (3 * s[i - 2]) + s[i - 3],
+                _ => (4 * s[i - 1]) - (6 * s[i - 2]) + (4 * s[i - 3]) - s[i - 4],
+            };
+        }
+    }
+
+    internal static byte Crc8(ReadOnlySpan<byte> bytes)
+    {
+        byte crc = 0;
+        foreach (var b in bytes)
+        {
+            crc ^= b;
+            for (var i = 0; i < 8; i++)
+            {
+                crc = (crc & 0x80) != 0 ? (byte)((crc << 1) ^ 0x07) : (byte)(crc << 1);
+            }
+        }
+
+        return crc;
+    }
+
+    private sealed record StreamInfo(int SampleRate, int Channels, int BitsPerSample, long TotalSamples);
+
+    private readonly record struct FrameHeader(int BlockSize, int ChannelAssignment, int BitsPerSample);
+}
