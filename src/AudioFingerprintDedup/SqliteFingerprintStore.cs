@@ -1,30 +1,64 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace AudioFingerprintDedup;
 
 /// <summary>
 /// SQLite-backed <see cref="IFingerprintStore"/>. Fingerprints are kept as blobs, and every non-silent
-/// hash is also written to an indexed <c>hash_index</c> table for candidate lookup.
+/// hash is also written to an indexed <c>hash_index</c> table for candidate lookup. The database records the
+/// <see cref="FingerprinterOptions"/> its hashes were computed with and refuses to open with different ones.
 /// </summary>
 public sealed class SqliteFingerprintStore : IFingerprintStore, IDisposable
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
+    private const int DefaultBusyTimeoutMilliseconds = 5000;
+    private const string FingerprinterOptionsKey = "fingerprinter_options";
     private readonly SqliteConnection _connection;
 
-    /// <summary>Opens (or creates) a store using a SQLite connection string.</summary>
-    public SqliteFingerprintStore(string connectionString)
+    /// <summary>
+    /// Opens (or creates) a store using a SQLite connection string.
+    /// </summary>
+    /// <param name="connectionString">Connection string passed to <see cref="SqliteConnection"/>.</param>
+    /// <param name="fingerprinterOptions">Options of the fingerprinter that will write to this store; null means defaults. A new database records them; an existing one must have been created with equal options.</param>
+    /// <param name="busyTimeoutMilliseconds">How long a statement waits for a lock held by another connection before failing with SQLITE_BUSY. 0 fails immediately; must not be negative.</param>
+    /// <exception cref="InvalidOperationException">The database has a newer schema than this build supports, or was built with different fingerprinter options.</exception>
+    public SqliteFingerprintStore(
+        string connectionString,
+        FingerprinterOptions? fingerprinterOptions = null,
+        int busyTimeoutMilliseconds = DefaultBusyTimeoutMilliseconds)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentOutOfRangeException.ThrowIfNegative(busyTimeoutMilliseconds);
         _connection = new SqliteConnection(connectionString);
-        _connection.Open();
-        Execute("PRAGMA journal_mode = WAL;");
-        Execute("PRAGMA foreign_keys = ON;");
-        EnsureSchema();
+        try
+        {
+            _connection.Open();
+            Execute($"PRAGMA busy_timeout = {busyTimeoutMilliseconds};");
+            Execute("PRAGMA journal_mode = WAL;");
+            Execute("PRAGMA foreign_keys = ON;");
+            EnsureSchema(fingerprinterOptions ?? new FingerprinterOptions());
+        }
+        catch
+        {
+            _connection.Dispose();
+            throw;
+        }
     }
 
-    /// <summary>Opens (or creates) a store in a database file.</summary>
-    public static SqliteFingerprintStore OpenFile(string path) =>
-        new(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+    /// <summary>
+    /// Opens (or creates) a store in a database file.
+    /// </summary>
+    /// <param name="path">Path of the database file; created when missing.</param>
+    /// <param name="fingerprinterOptions">See the connection-string constructor.</param>
+    /// <param name="busyTimeoutMilliseconds">See the connection-string constructor.</param>
+    public static SqliteFingerprintStore OpenFile(
+        string path,
+        FingerprinterOptions? fingerprinterOptions = null,
+        int busyTimeoutMilliseconds = DefaultBusyTimeoutMilliseconds) =>
+        new(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+            fingerprinterOptions,
+            busyTimeoutMilliseconds);
 
     /// <summary>Creates a private in-memory store that lives as long as the instance.</summary>
     public static SqliteFingerprintStore OpenInMemory() => new("Data Source=:memory:");
@@ -143,7 +177,8 @@ public sealed class SqliteFingerprintStore : IFingerprintStore, IDisposable
     {
         ArgumentNullException.ThrowIfNull(hashes);
         var hits = new List<HashHit>();
-        using var tx = _connection.BeginTransaction();
+        // Deferred: lookups only read the main database, so they must not queue behind an index writer.
+        using var tx = _connection.BeginTransaction(deferred: true);
         Execute("DELETE FROM temp.query_hashes;", tx);
         using (var ins = Command("INSERT INTO temp.query_hashes (hash, offset) VALUES ($h, $o);", tx))
         {
@@ -182,7 +217,7 @@ public sealed class SqliteFingerprintStore : IFingerprintStore, IDisposable
     /// <inheritdoc />
     public void Dispose() => _connection.Dispose();
 
-    private void EnsureSchema()
+    private void EnsureSchema(FingerprinterOptions fingerprinterOptions)
     {
         Execute(
             """
@@ -206,18 +241,74 @@ public sealed class SqliteFingerprintStore : IFingerprintStore, IDisposable
             CREATE TEMP TABLE IF NOT EXISTS query_hashes (hash INTEGER NOT NULL, offset INTEGER NOT NULL);
             """);
 
-        using var get = Command("SELECT value FROM meta WHERE key = 'schema_version';");
-        var existing = get.ExecuteScalar() as string;
-        if (existing is null)
+        var version = ReadMeta("schema_version");
+        if (version is null)
         {
-            using var set = Command("INSERT INTO meta (key, value) VALUES ('schema_version', $v);");
-            set.Parameters.AddWithValue("$v", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            set.ExecuteNonQuery();
+            using var tx = _connection.BeginTransaction();
+            SetMeta("schema_version", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), tx);
+            SetMeta(FingerprinterOptionsKey, JsonSerializer.Serialize(fingerprinterOptions), tx);
+            tx.Commit();
         }
-        else if (existing != SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        else
         {
-            throw new InvalidOperationException($"Unsupported fingerprint database schema version {existing}.");
+            if (!int.TryParse(version, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var current)
+                || current < 1
+                || current > SchemaVersion)
+            {
+                throw new InvalidOperationException($"Unsupported fingerprint database schema version {version}.");
+            }
+
+            for (var v = current; v < SchemaVersion; v++)
+            {
+                Migrate(v);
+            }
         }
+
+        var stored = ReadMeta(FingerprinterOptionsKey);
+        var storedOptions = stored is null ? null : JsonSerializer.Deserialize<FingerprinterOptions>(stored);
+        if (storedOptions != fingerprinterOptions)
+        {
+            throw new InvalidOperationException(
+                $"Fingerprint database was built with fingerprinter options {stored ?? "(none)"}, but the fingerprinter uses " +
+                $"{JsonSerializer.Serialize(fingerprinterOptions)}. Use a fresh database or reindex (delete the database file and run index again).");
+        }
+    }
+
+    /// <summary>
+    /// Upgrades the schema from version <paramref name="from"/> to <c>from + 1</c>. Each step runs in its own
+    /// transaction together with the schema_version update, so a failed step leaves the database at <paramref name="from"/>.
+    /// </summary>
+    private void Migrate(int from)
+    {
+        using var tx = _connection.BeginTransaction();
+        switch (from)
+        {
+            case 1:
+                // Version 1 did not record fingerprinter options. They are assumed to be the defaults, which is what
+                // the CLI always used; a store opened with other options is then refused by the constructor.
+                SetMeta(FingerprinterOptionsKey, JsonSerializer.Serialize(new FingerprinterOptions()), tx);
+                break;
+            default:
+                throw new InvalidOperationException($"No migration from fingerprint database schema version {from}.");
+        }
+
+        SetMeta("schema_version", (from + 1).ToString(System.Globalization.CultureInfo.InvariantCulture), tx);
+        tx.Commit();
+    }
+
+    private string? ReadMeta(string key)
+    {
+        using var cmd = Command("SELECT value FROM meta WHERE key = $k;");
+        cmd.Parameters.AddWithValue("$k", key);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    private void SetMeta(string key, string value, SqliteTransaction tx)
+    {
+        using var cmd = Command("INSERT OR REPLACE INTO meta (key, value) VALUES ($k, $v);", tx);
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value);
+        cmd.ExecuteNonQuery();
     }
 
     private SqliteCommand Command(string sql, SqliteTransaction? tx = null)

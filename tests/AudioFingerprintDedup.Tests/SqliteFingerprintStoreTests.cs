@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace AudioFingerprintDedup.Tests;
 
 public sealed class SqliteFingerprintStoreTests : IDisposable
@@ -98,5 +100,144 @@ public sealed class SqliteFingerprintStoreTests : IDisposable
         {
             dir.Delete(true);
         }
+    }
+
+    [Fact]
+    public void Reader_ProceedsWhileAnotherConnectionHoldsWriteLock()
+    {
+        WithTempDatabase(path =>
+        {
+            using var writer = SqliteFingerprintStore.OpenFile(path);
+            writer.Upsert(Record("/a.wav"), new Fingerprint([42], 0.1, 1));
+            using var reader = SqliteFingerprintStore.OpenFile(path);
+
+            using var holder = OpenRaw(path);
+            Exec(holder, "BEGIN IMMEDIATE;");
+            Exec(holder, "UPDATE meta SET value = value WHERE key = 'schema_version';");
+
+            Assert.Equal("/a.wav", reader.GetFile("/a.wav")!.Path);
+            Assert.Single(reader.ListFiles());
+            Assert.Single(reader.Lookup([42]));
+            Assert.NotNull(reader.GetFingerprint(reader.GetFile("/a.wav")!.Id));
+
+            Exec(holder, "ROLLBACK;");
+        });
+    }
+
+    [Fact]
+    public void Writer_WaitsForLockHolder_UpToBusyTimeout()
+    {
+        WithTempDatabase(path =>
+        {
+            using var writer = SqliteFingerprintStore.OpenFile(path, busyTimeoutMilliseconds: 5000);
+
+            using var holder = OpenRaw(path);
+            Exec(holder, "BEGIN IMMEDIATE;");
+            Exec(holder, "UPDATE meta SET value = value WHERE key = 'schema_version';");
+
+            var pending = Task.Run(() => writer.Upsert(Record("/b.wav"), new Fingerprint([7], 0.1, 1)));
+            Thread.Sleep(200);
+            Assert.False(pending.IsCompleted);
+
+            Exec(holder, "COMMIT;");
+            pending.Wait();
+            Assert.Single(writer.Lookup([7]));
+        });
+    }
+
+    [Fact]
+    public void OpenFile_WithDifferentFingerprinterOptions_IsRejected()
+    {
+        WithTempDatabase(path =>
+        {
+            using (var store = SqliteFingerprintStore.OpenFile(path))
+            {
+                store.Upsert(Record("/a.wav"), new Fingerprint([42], 0.1, 1));
+            }
+
+            var other = new ChromaFingerprinter(new FingerprinterOptions { HopSize = 512 });
+            var ex = Assert.Throws<InvalidOperationException>(() => SqliteFingerprintStore.OpenFile(path, other.Options));
+            Assert.Contains("fresh database or reindex", ex.Message);
+
+            using var same = SqliteFingerprintStore.OpenFile(path, new FingerprinterOptions());
+            Assert.Single(same.Lookup([42]));
+        });
+    }
+
+    [Fact]
+    public void OpenFile_V1Database_MigratesToCurrentSchema()
+    {
+        WithTempDatabase(path =>
+        {
+            using (var raw = OpenRaw(path))
+            {
+                Exec(raw, """
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                    CREATE TABLE files (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT NOT NULL UNIQUE,
+                        size INTEGER NOT NULL,
+                        mtime INTEGER NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        duration REAL NOT NULL,
+                        frame_count INTEGER NOT NULL,
+                        frame_seconds REAL NOT NULL,
+                        hashes BLOB NOT NULL);
+                    CREATE TABLE hash_index (
+                        hash INTEGER NOT NULL,
+                        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        offset INTEGER NOT NULL);
+                    CREATE INDEX ix_hash_index_hash ON hash_index(hash);
+                    CREATE INDEX ix_hash_index_file ON hash_index(file_id);
+                    INSERT INTO files (path, size, mtime, content_hash, duration, frame_count, frame_seconds, hashes)
+                        VALUES ('/v1.wav', 10, 20, 'abc', 1.5, 2, 0.1, X'0100000002000000');
+                    INSERT INTO hash_index (hash, file_id, offset) VALUES (1, 1, 0), (2, 1, 1);
+                    """);
+            }
+
+            using (var store = SqliteFingerprintStore.OpenFile(path))
+            {
+                var file = store.GetFile("/v1.wav")!;
+                Assert.Equal([1u, 2u], store.GetFingerprint(file.Id)!.Hashes);
+                var hit = Assert.Single(store.Lookup([2]));
+                Assert.Equal((file.Id, 1), (hit.FileId, hit.StoredOffset));
+            }
+
+            using var check = OpenRaw(path);
+            using var version = check.CreateCommand();
+            version.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+            Assert.Equal("2", version.ExecuteScalar());
+            using var options = check.CreateCommand();
+            options.CommandText = "SELECT COUNT(*) FROM meta WHERE key = 'fingerprinter_options';";
+            Assert.Equal(1L, options.ExecuteScalar());
+        });
+    }
+
+    private static void WithTempDatabase(Action<string> body)
+    {
+        var dir = Directory.CreateTempSubdirectory("afdedup-store-");
+        try
+        {
+            body(Path.Combine(dir.FullName, "x.db"));
+        }
+        finally
+        {
+            dir.Delete(true);
+        }
+    }
+
+    private static SqliteConnection OpenRaw(string path)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        connection.Open();
+        return connection;
+    }
+
+    private static void Exec(SqliteConnection connection, string sql)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
     }
 }
