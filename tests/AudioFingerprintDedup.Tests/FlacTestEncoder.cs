@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace AudioFingerprintDedup.Tests;
 
 public enum FlacSubframeKind
@@ -42,10 +44,7 @@ internal static class FlacTestEncoder
         w.WriteBits((uint)(bitsPerSample - 1), 5);
         w.WriteBits((uint)((long)total >> 32), 4);
         w.WriteBits((uint)total, 32);
-        for (var i = 0; i < 16; i++)
-        {
-            w.WriteBits(0, 8);
-        }
+        w.WriteBytes(Md5OfPcm(channels, bitsPerSample));
 
         var frame = 0u;
         for (var start = 0; start < total; start += blockSize, frame++)
@@ -96,10 +95,33 @@ internal static class FlacTestEncoder
             }
 
             w.Align();
-            w.WriteBits(0, 16);
+            w.WriteBits(FlacDecoder.Crc16(w.Bytes(headerStart)), 16);
         }
 
         return w.ToArray();
+    }
+
+    /// <summary>MD5 over interleaved little-endian samples at the stream bit depth, as STREAMINFO requires.</summary>
+    private static byte[] Md5OfPcm(int[][] channels, int bitsPerSample)
+    {
+        var bytesPerSample = (bitsPerSample + 7) / 8;
+        var total = channels[0].Length;
+        var pcm = new byte[total * channels.Length * bytesPerSample];
+        var k = 0;
+        for (var i = 0; i < total; i++)
+        {
+            foreach (var channel in channels)
+            {
+                for (var b = 0; b < bytesPerSample; b++)
+                {
+                    pcm[k++] = (byte)(channel[i] >> (8 * b));
+                }
+            }
+        }
+
+        using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        md5.AppendData(pcm);
+        return md5.GetHashAndReset();
     }
 
     private static void WriteSubframe(BitWriter w, long[] s, int bps, FlacSubframeKind kind)

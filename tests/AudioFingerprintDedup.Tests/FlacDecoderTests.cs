@@ -82,4 +82,59 @@ public class FlacDecoderTests
         flac[firstFrame + 4] ^= 0xFF;
         Assert.Throws<AudioFormatException>(() => new FlacDecoder().Decode(new MemoryStream(flac)));
     }
+
+    [Fact]
+    public void Decode_ValidStream_HasNoWarnings()
+    {
+        var pcm = Pcm(TestAudio.Melody(1, 0.5, 22050));
+        var flac = FlacTestEncoder.Encode([pcm], 22050, blockSize: 1000);
+
+        var audio = new FlacDecoder().Decode(new MemoryStream(flac));
+
+        Assert.Empty(audio.Warnings);
+        Assert.Equal(pcm.Length, audio.Samples.Length);
+    }
+
+    [Fact]
+    public void Decode_FlippedResidualByte_SkipsFrameAndWarns()
+    {
+        var pcm = Pcm(TestAudio.Melody(1, 0.5, 22050));
+        var flac = FlacTestEncoder.Encode([pcm], 22050, blockSize: 1000);
+        var secondFrame = FindSync(flac, 4 + 4 + 34 + 1);
+        flac[secondFrame + 20] ^= 0x10;
+
+        var audio = new FlacDecoder().Decode(new MemoryStream(flac));
+
+        var warning = Assert.Single(audio.Warnings);
+        Assert.Contains("CRC-16", warning);
+        Assert.Equal(pcm.Length - 1000, audio.Samples.Length);
+    }
+
+    [Fact]
+    public void Decode_Md5Mismatch_IsReported()
+    {
+        var pcm = Pcm(TestAudio.Melody(1, 0.5, 22050));
+        var flac = FlacTestEncoder.Encode([pcm], 22050, blockSize: 1000);
+        var streamInfoMd5 = 4 + 4 + 18;
+        flac[streamInfoMd5] ^= 0xFF;
+
+        var audio = new FlacDecoder().Decode(new MemoryStream(flac));
+
+        var warning = Assert.Single(audio.Warnings);
+        Assert.Contains("MD5", warning);
+        Assert.Equal(pcm.Length, audio.Samples.Length);
+    }
+
+    private static int FindSync(byte[] data, int from)
+    {
+        for (var p = from; p + 1 < data.Length; p++)
+        {
+            if (data[p] == 0xFF && (data[p + 1] & 0xFE) == 0xF8)
+            {
+                return p;
+            }
+        }
+
+        throw new InvalidOperationException("No frame sync found.");
+    }
 }

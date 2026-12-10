@@ -8,6 +8,12 @@ namespace AudioFingerprintDedup;
 /// <param name="SourceChannels">Number of channels in the original stream.</param>
 public sealed record PcmAudio(float[] Samples, int SampleRate, int SourceChannels)
 {
+    /// <summary>
+    /// Non-fatal problems found while decoding, such as corrupt frames that were skipped or a failed MD5 check.
+    /// Empty when decoding was clean.
+    /// </summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+
     /// <summary>Gets the duration in seconds.</summary>
     public double DurationSeconds => SampleRate == 0 ? 0 : (double)Samples.Length / SampleRate;
 

@@ -61,7 +61,7 @@ public sealed class LibraryIndexer
             progress?.Report(path);
             try
             {
-                switch (IndexFile(path))
+                switch (IndexFileCore(path, failed))
                 {
                     case IndexOutcome.Added:
                         added++;
@@ -97,7 +97,10 @@ public sealed class LibraryIndexer
     }
 
     /// <summary>Indexes a single file, reusing the stored fingerprint when the file is unchanged.</summary>
-    public IndexOutcome IndexFile(string path)
+    public IndexOutcome IndexFile(string path) => IndexFileCore(path, null);
+
+    /// <param name="failed">When not null, decoder warnings for a freshly decoded file are appended here as "path: warning".</param>
+    private IndexOutcome IndexFileCore(string path, List<string>? failed)
     {
         var full = Path.GetFullPath(path);
         var info = new FileInfo(full);
@@ -116,6 +119,7 @@ public sealed class LibraryIndexer
         }
 
         var audio = _decoder.DecodeFile(full);
+        failed?.AddRange(audio.Warnings.Select(w => $"{full}: {w}"));
         var fingerprint = _fingerprinter.Compute(audio);
         _store.Upsert(
             new FileRecord(0, full, info.Length, mtime, contentHash, fingerprint.DurationSeconds, fingerprint.Hashes.Length),

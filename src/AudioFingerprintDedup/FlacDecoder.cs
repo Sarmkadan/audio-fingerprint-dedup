@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace AudioFingerprintDedup;
 
 /// <summary>
@@ -24,7 +26,10 @@ public sealed class FlacDecoder : IPcmDecoder
         var info = ReadMetadata(data, out var position);
         var reader = new FlacBitReader(data, position);
         var output = new List<float>(info.TotalSamples > 0 ? (int)Math.Min(info.TotalSamples, int.MaxValue / 2) : 1 << 16);
+        var warnings = new List<string>();
+        using var md5 = info.Md5 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         var frames = 0;
+        var intactFrames = 0;
 
         while (FindSync(data, reader))
         {
@@ -40,10 +45,31 @@ public sealed class FlacDecoder : IPcmDecoder
                 continue;
             }
 
-            var channels = DecodeFrame(reader, header);
-            reader.AlignToByte();
-            reader.ReadBits(16);
             frames++;
+            long[][] channels;
+            try
+            {
+                channels = DecodeFrame(reader, header);
+                reader.AlignToByte();
+                var frameEnd = reader.BytePosition;
+                if (reader.ReadBits(16) != Crc16(data.AsSpan(frameStart, frameEnd - frameStart)))
+                {
+                    throw new AudioFormatException("CRC-16 mismatch.");
+                }
+            }
+            catch (AudioFormatException ex)
+            {
+                warnings.Add($"FLAC frame at byte {frameStart} skipped: {ex.Message}");
+                reader.SeekToByte(frameStart + 1);
+                continue;
+            }
+
+            intactFrames++;
+            if (md5 is not null)
+            {
+                var remaining = info.TotalSamples > 0 ? (int)Math.Min(info.TotalSamples - output.Count, int.MaxValue) : int.MaxValue;
+                HashPcm(md5, channels, Math.Min(header.BlockSize, remaining), info.BitsPerSample);
+            }
 
             var frameScale = 1.0f / (1L << (header.BitsPerSample - 1));
             for (var i = 0; i < header.BlockSize; i++)
@@ -63,9 +89,15 @@ public sealed class FlacDecoder : IPcmDecoder
             }
         }
 
-        if (frames == 0 && info.TotalSamples > 0)
+        if (intactFrames == 0 && info.TotalSamples > 0)
         {
             throw new AudioFormatException("FLAC stream contains no decodable frames.");
+        }
+
+        // A skipped frame makes the signature meaningless, so only verify it when every frame was intact.
+        if (md5 is not null && intactFrames == frames && !md5.GetHashAndReset().AsSpan().SequenceEqual(info.Md5))
+        {
+            warnings.Add("Decoded audio MD5 does not match the STREAMINFO signature.");
         }
 
         var samples = output.ToArray();
@@ -74,7 +106,27 @@ public sealed class FlacDecoder : IPcmDecoder
             Array.Resize(ref samples, (int)info.TotalSamples);
         }
 
-        return new PcmAudio(samples, info.SampleRate, info.Channels);
+        return new PcmAudio(samples, info.SampleRate, info.Channels) { Warnings = warnings };
+    }
+
+    private static void HashPcm(IncrementalHash md5, long[][] channels, int frameCount, int bitsPerSample)
+    {
+        var bytesPerSample = (bitsPerSample + 7) / 8;
+        var buffer = new byte[frameCount * channels.Length * bytesPerSample];
+        var k = 0;
+        for (var i = 0; i < frameCount; i++)
+        {
+            for (var c = 0; c < channels.Length; c++)
+            {
+                var value = channels[c][i];
+                for (var b = 0; b < bytesPerSample; b++)
+                {
+                    buffer[k++] = (byte)(value >> (8 * b));
+                }
+            }
+        }
+
+        md5.AppendData(buffer);
     }
 
     private static StreamInfo ReadMetadata(byte[] data, out int position)
@@ -100,6 +152,11 @@ public sealed class FlacDecoder : IPcmDecoder
 
             if (type == 0)
             {
+                if (length < 34)
+                {
+                    throw new AudioFormatException("Invalid FLAC STREAMINFO block.");
+                }
+
                 var r = new FlacBitReader(data, position);
                 r.ReadBits(16);
                 r.ReadBits(16);
@@ -109,7 +166,9 @@ public sealed class FlacDecoder : IPcmDecoder
                 var channels = (int)r.ReadBits(3) + 1;
                 var bps = (int)r.ReadBits(5) + 1;
                 var total = ((long)r.ReadBits(4) << 32) | r.ReadBits(32);
-                info = new StreamInfo(sampleRate, channels, bps, total);
+                // All-zero MD5 means the encoder did not write a signature.
+                var md5 = data[(position + 18)..(position + 34)];
+                info = new StreamInfo(sampleRate, channels, bps, total, md5.Any(b => b != 0) ? md5 : null);
             }
 
             position += length;
@@ -413,7 +472,22 @@ public sealed class FlacDecoder : IPcmDecoder
         return crc;
     }
 
-    private sealed record StreamInfo(int SampleRate, int Channels, int BitsPerSample, long TotalSamples);
+    internal static ushort Crc16(ReadOnlySpan<byte> bytes)
+    {
+        ushort crc = 0;
+        foreach (var b in bytes)
+        {
+            crc ^= (ushort)(b << 8);
+            for (var i = 0; i < 8; i++)
+            {
+                crc = (crc & 0x8000) != 0 ? (ushort)((crc << 1) ^ 0x8005) : (ushort)(crc << 1);
+            }
+        }
+
+        return crc;
+    }
+
+    private sealed record StreamInfo(int SampleRate, int Channels, int BitsPerSample, long TotalSamples, byte[]? Md5);
 
     private readonly record struct FrameHeader(int BlockSize, int ChannelAssignment, int BitsPerSample);
 }
