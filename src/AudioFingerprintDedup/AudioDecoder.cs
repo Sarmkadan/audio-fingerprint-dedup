@@ -29,11 +29,23 @@ public sealed class AudioDecoder : IPcmDecoder
     /// <inheritdoc />
     public bool CanDecode(string path) => _decoders.Any(d => d.CanDecode(path));
 
-    /// <summary>Decodes a file by path using the first decoder that accepts it; falls back to later decoders on format errors.</summary>
+    /// <summary>
+    /// Decodes a file by path. A WAV or FLAC signature in the first bytes is tried first, whatever the extension, using
+    /// the matching registered decoder; then the decoders that accept the extension run in order. Format errors move on to the next decoder.
+    /// </summary>
     public PcmAudio DecodeFile(string path)
     {
+        var contentDecoder = RegisteredDecoderFor(SniffFile(path));
+        var ordered = new List<IPcmDecoder>();
+        if (contentDecoder is not null)
+        {
+            ordered.Add(contentDecoder);
+        }
+
+        ordered.AddRange(_decoders.Where(d => d.CanDecode(path) && !ReferenceEquals(d, contentDecoder)));
+
         AudioFormatException? last = null;
-        foreach (var decoder in _decoders.Where(d => d.CanDecode(path)))
+        foreach (var decoder in ordered)
         {
             try
             {
@@ -58,19 +70,42 @@ public sealed class AudioDecoder : IPcmDecoder
     public PcmAudio Decode(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        Span<byte> magic = stackalloc byte[4];
-        var read = stream.ReadAtLeast(magic, 4, throwOnEndOfStream: false);
         using var rest = new MemoryStream();
-        rest.Write(magic[..read]);
         stream.CopyTo(rest);
         rest.Position = 0;
 
-        IPcmDecoder decoder = magic[..read].SequenceEqual("fLaC"u8)
-            ? _decoders.OfType<FlacDecoder>().FirstOrDefault() ?? new FlacDecoder()
-            : magic[..read].SequenceEqual("RIFF"u8)
-                ? _decoders.OfType<WavDecoder>().FirstOrDefault() ?? new WavDecoder()
-                : _decoders.OfType<FfmpegPcmDecoder>().FirstOrDefault()
-                    ?? throw new AudioFormatException("Unrecognized audio stream and no ffmpeg fallback configured.");
+        var head = rest.GetBuffer().AsSpan(0, (int)Math.Min(rest.Length, AudioSniffer.SniffBytes));
+        IPcmDecoder decoder = AudioSniffer.Sniff(head) switch
+        {
+            AudioKind.Flac => _decoders.OfType<FlacDecoder>().FirstOrDefault() ?? new FlacDecoder(),
+            AudioKind.Wav => _decoders.OfType<WavDecoder>().FirstOrDefault() ?? new WavDecoder(),
+            _ => _decoders.OfType<FfmpegPcmDecoder>().FirstOrDefault()
+                ?? throw new AudioFormatException("Unrecognized audio stream and no ffmpeg fallback configured."),
+        };
         return decoder.Decode(rest);
     }
+
+    /// <summary>Reads the head of a file and classifies it. I/O errors yield Unknown so the extension path reports them as before.</summary>
+    private static AudioKind SniffFile(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            Span<byte> head = stackalloc byte[AudioSniffer.SniffBytes];
+            var read = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+            return AudioSniffer.Sniff(head[..read]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return AudioKind.Unknown;
+        }
+    }
+
+    /// <summary>Returns the registered managed decoder for a sniffed kind; null when the kind is unknown or no such decoder was supplied.</summary>
+    private IPcmDecoder? RegisteredDecoderFor(AudioKind kind) => kind switch
+    {
+        AudioKind.Wav => _decoders.OfType<WavDecoder>().FirstOrDefault(),
+        AudioKind.Flac => _decoders.OfType<FlacDecoder>().FirstOrDefault(),
+        _ => null,
+    };
 }
