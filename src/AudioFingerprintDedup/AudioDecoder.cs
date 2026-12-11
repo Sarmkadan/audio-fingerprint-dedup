@@ -37,6 +37,11 @@ public sealed class AudioDecoder : IPcmDecoder
         {
             try
             {
+                if (decoder is FfmpegPcmDecoder ffmpeg)
+                {
+                    return ffmpeg.DecodeFile(path);
+                }
+
                 using var stream = File.OpenRead(path);
                 return decoder.Decode(stream);
             }

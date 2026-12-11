@@ -53,46 +53,133 @@ public sealed class FfmpegPcmDecoder : IPcmDecoder
     public PcmAudio Decode(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        using var process = Start(
-        [
-            "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-            "-f", "f32le", "-ac", "1", "-ar", _sampleRate.ToString(System.Globalization.CultureInfo.InvariantCulture), "pipe:1",
-        ]);
+        return Run(OutputArguments("-hide_banner", "-loglevel", "error", "-i", "pipe:0"), stream);
+    }
 
-        var feed = Task.Run(() =>
+    /// <summary>
+    /// Decodes a file by passing its path to ffmpeg instead of piping it through stdin, so containers that need
+    /// seeking (MP4/M4A/MOV with the moov atom at the end, some WMA and Matroska files) can be read.
+    /// </summary>
+    /// <param name="path">Path to the audio file; made absolute before ffmpeg is started.</param>
+    /// <exception cref="AudioFormatException">ffmpeg failed, timed out, or produced more than 2 GB of PCM.</exception>
+    public PcmAudio DecodeFile(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        return Run(OutputArguments("-hide_banner", "-loglevel", "error", "-nostdin", "-i", fullPath), input: null);
+    }
+
+    /// <summary>Maximum time ffmpeg may run before it is killed. Infinite by default, so a hung ffmpeg blocks until it exits.</summary>
+    public TimeSpan Timeout { get; init; } = System.Threading.Timeout.InfiniteTimeSpan;
+
+    private const int MaxErrorChars = 4096;
+
+    private string[] OutputArguments(params string[] head) =>
+    [
+        .. head,
+        "-f", "f32le", "-ac", "1", "-ar", _sampleRate.ToString(System.Globalization.CultureInfo.InvariantCulture), "pipe:1",
+    ];
+
+    private PcmAudio Run(string[] arguments, Stream? input)
+    {
+        using var process = Start(arguments);
+        try
         {
-            try
-            {
-                stream.CopyTo(process.StandardInput.BaseStream);
-            }
-            catch (IOException)
-            {
-                // ffmpeg may close stdin early once it has enough data.
-            }
-            finally
+            Task feed = Task.CompletedTask;
+            if (input is null)
             {
                 process.StandardInput.Close();
             }
-        });
-        var errors = process.StandardError.ReadToEndAsync();
+            else
+            {
+                feed = Task.Run(() => FeedStdin(input, process));
+            }
 
-        using var pcm = new MemoryStream();
-        process.StandardOutput.BaseStream.CopyTo(pcm);
-        feed.GetAwaiter().GetResult();
-        process.WaitForExit();
-        if (process.ExitCode != 0)
+            var copy = Task.Run(() => ReadAll(process.StandardOutput.BaseStream));
+            var errors = process.StandardError.ReadToEndAsync();
+
+            var all = Task.WhenAll(feed, copy, errors);
+            if (!ReferenceEquals(Task.WhenAny(all, Task.Delay(Timeout)).GetAwaiter().GetResult(), all))
+            {
+                throw new AudioFormatException($"ffmpeg timed out after {Timeout.TotalSeconds:0} s");
+            }
+
+            all.GetAwaiter().GetResult();
+            process.WaitForExit();
+            if (process.ExitCode != 0)
+            {
+                var text = errors.Result.Trim();
+                if (text.Length > MaxErrorChars)
+                {
+                    text = text[..MaxErrorChars];
+                }
+
+                throw new AudioFormatException($"ffmpeg failed: {text}");
+            }
+
+            using var pcm = copy.Result;
+            var bytes = pcm.GetBuffer().AsSpan(0, (int)pcm.Length);
+            var samples = new float[bytes.Length / 4];
+            for (var i = 0; i < samples.Length; i++)
+            {
+                samples[i] = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(bytes[(i * 4)..]);
+            }
+
+            return new PcmAudio(samples, _sampleRate, 1);
+        }
+        catch (Exception)
         {
-            throw new AudioFormatException($"ffmpeg failed: {errors.GetAwaiter().GetResult().Trim()}");
+            KillTree(process);
+            throw;
+        }
+    }
+
+    private static void FeedStdin(Stream input, Process process)
+    {
+        try
+        {
+            input.CopyTo(process.StandardInput.BaseStream);
+        }
+        catch (IOException)
+        {
+            // ffmpeg may close stdin early once it has enough data.
+        }
+        finally
+        {
+            process.StandardInput.Close();
+        }
+    }
+
+    private static MemoryStream ReadAll(Stream source)
+    {
+        var destination = new MemoryStream();
+        var buffer = new byte[81920];
+        int read;
+        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (destination.Length + read > Array.MaxLength)
+            {
+                throw new AudioFormatException("ffmpeg output exceeds 2 GB.");
+            }
+
+            destination.Write(buffer, 0, read);
         }
 
-        var bytes = pcm.GetBuffer().AsSpan(0, (int)pcm.Length);
-        var samples = new float[bytes.Length / 4];
-        for (var i = 0; i < samples.Length; i++)
-        {
-            samples[i] = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(bytes[(i * 4)..]);
-        }
+        return destination;
+    }
 
-        return new PcmAudio(samples, _sampleRate, 1);
+    private static void KillTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // The process exited between the check and the kill.
+        }
     }
 
     private Process Start(IEnumerable<string> arguments)
