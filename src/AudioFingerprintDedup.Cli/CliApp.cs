@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace AudioFingerprintDedup.Cli;
 
@@ -86,12 +87,13 @@ public static class CliApp
             throw new ArgumentException("--format must be json or csv.");
         }
 
+        var dbPath = Path.GetFullPath(ResolveDatabasePath(args));
         using var store = OpenStore(args, mustExist: true);
         var report = DuplicateReport.Build(store, new Matcher(store), threshold);
         var text = format == "json" ? report.ToJson() + "\n" : report.ToCsv();
         if (args.Options.TryGetValue("output", out var output))
         {
-            File.WriteAllText(output, text);
+            WriteReport(output, dbPath, text);
             stdout.WriteLine($"wrote {report.Pairs.Count} pairs in {report.Groups.Count} groups to {output}");
         }
         else
@@ -129,13 +131,70 @@ public static class CliApp
 
     private static SqliteFingerprintStore OpenStore(ParsedArgs args, bool mustExist)
     {
-        var env = Environment.GetEnvironmentVariable("AFDEDUP_DB");
-        var path = args.Options.GetValueOrDefault("db")
-            ?? (string.IsNullOrWhiteSpace(env) ? null : env)
-            ?? DefaultDatabase;
+        var path = ResolveDatabasePath(args);
         return mustExist
             ? SqliteFingerprintStore.OpenExistingFile(path)
             : SqliteFingerprintStore.OpenFile(path);
+    }
+
+    private static string ResolveDatabasePath(ParsedArgs args)
+    {
+        var env = Environment.GetEnvironmentVariable("AFDEDUP_DB");
+        return args.Options.GetValueOrDefault("db")
+            ?? (string.IsNullOrWhiteSpace(env) ? null : env)
+            ?? DefaultDatabase;
+    }
+
+    /// <summary>
+    /// Writes <paramref name="text"/> to <paramref name="output"/> as UTF-8 without a BOM, replacing any existing file atomically.
+    /// The text goes to a temporary sibling first, so a failed or interrupted write never leaves a partial report behind.
+    /// </summary>
+    /// <param name="output">Target file path. Its parent directory must already exist.</param>
+    /// <param name="dbPath">Full path of the fingerprint database that is open; <paramref name="output"/> must not be it.</param>
+    /// <param name="text">Report content to write.</param>
+    /// <exception cref="ArgumentException"><paramref name="output"/> is the database, one of its SQLite side files, or an existing directory.</exception>
+    /// <exception cref="DirectoryNotFoundException">The parent directory of <paramref name="output"/> does not exist.</exception>
+    internal static void WriteReport(string output, string dbPath, string text)
+    {
+        var target = Path.GetFullPath(output);
+        var db = Path.GetFullPath(dbPath);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var dbFile in new[] { db, db + "-wal", db + "-shm", db + "-journal" })
+        {
+            if (string.Equals(target, dbFile, comparison))
+            {
+                throw new ArgumentException("--output must not be the fingerprint database itself.");
+            }
+        }
+
+        if (Directory.Exists(target))
+        {
+            throw new ArgumentException($"--output is a directory: {target}");
+        }
+
+        var parent = Path.GetDirectoryName(target)!;
+        if (!Directory.Exists(parent))
+        {
+            throw new DirectoryNotFoundException($"Directory for --output does not exist: {parent}");
+        }
+
+        var temp = target + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(text);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temp, target, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
     }
 
     private static AudioDecoder CreateDecoder(ParsedArgs args)
