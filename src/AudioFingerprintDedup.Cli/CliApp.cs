@@ -20,6 +20,7 @@ public static class CliApp
           afdedup match <file> [--db <file>] [--threshold 0.5] [--ffmpeg [path]]
 
         The database defaults to $AFDEDUP_DB or ./afdedup.db. Nothing is ever deleted; reports only.
+        Put -- before paths that start with a dash, e.g. afdedup match -- --take2.wav.
         """;
 
     /// <summary>Runs the CLI and returns the process exit code.</summary>
@@ -171,13 +172,31 @@ public static class CliApp
         {
             var result = new ParsedArgs();
             var list = args.ToList();
+            var endOfOptions = false;
             for (var i = 0; i < list.Count; i++)
             {
                 var a = list[i];
-                if (!a.StartsWith("--", StringComparison.Ordinal))
+                if (endOfOptions || a == "-")
                 {
                     result.Positional.Add(a);
                     continue;
+                }
+
+                if (a == "--")
+                {
+                    endOfOptions = true;
+                    continue;
+                }
+
+                if (!a.StartsWith('-'))
+                {
+                    result.Positional.Add(a);
+                    continue;
+                }
+
+                if (!a.StartsWith("--", StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"Unknown option '{a}'. Run 'afdedup --help' for usage.");
                 }
 
                 var name = a[2..];
@@ -196,12 +215,16 @@ public static class CliApp
 
                 if (inline is not null)
                 {
-                    result.Options[name] = inline;
+                    if (!_valued.Contains(name))
+                    {
+                        throw new ArgumentException($"Option '--{name}' does not take a value.");
+                    }
+
+                    result.Options[name] = RequireNonEmpty(name, inline);
                 }
-                else if (_valued.Contains(name) && i + 1 < list.Count && !list[i + 1].StartsWith("--", StringComparison.Ordinal)
-                         && !(_flags.Contains(name) && !LooksLikeExecutable(list[i + 1])))
+                else if (_valued.Contains(name) && i + 1 < list.Count && CanTakeValue(name, list[i + 1]))
                 {
-                    result.Options[name] = list[++i];
+                    result.Options[name] = RequireNonEmpty(name, list[++i]);
                 }
                 else if (_flags.Contains(name))
                 {
@@ -230,6 +253,20 @@ public static class CliApp
 
             return value;
         }
+
+        private static bool CanTakeValue(string name, string next)
+        {
+            if (next.StartsWith("--", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            // --ffmpeg is also a switch, so only an executable-looking token that is not a directory is its value.
+            return !_flags.Contains(name) || (LooksLikeExecutable(next) && !Directory.Exists(next));
+        }
+
+        private static string RequireNonEmpty(string name, string value) =>
+            value.Length > 0 ? value : throw new ArgumentException($"Option '--{name}' requires a non-empty value.");
 
         private static bool LooksLikeExecutable(string value) =>
             Path.GetFileNameWithoutExtension(value).Contains("ffmpeg", StringComparison.OrdinalIgnoreCase);
