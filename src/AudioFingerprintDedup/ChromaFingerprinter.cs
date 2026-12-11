@@ -16,6 +16,13 @@ public sealed record FingerprinterOptions
 
     /// <summary>Gets the RMS level (linear, full scale = 1) below which a frame is treated as silence.</summary>
     public double SilenceRms { get; init; } = 1e-3;
+
+    /// <summary>
+    /// Gets the factor applied to the file's 95th-percentile frame RMS to derive a silence gate for quiet files.
+    /// The gate never exceeds <see cref="SilenceRms"/>, so files at normal level are unaffected. Zero or negative
+    /// disables the relative gate and uses <see cref="SilenceRms"/> alone.
+    /// </summary>
+    public double RelativeSilence { get; init; } = 1e-2;
 }
 
 /// <summary>
@@ -31,6 +38,7 @@ public sealed class ChromaFingerprinter : IFingerprinter
     private const int Bands = 9;
     private const double MinFrequency = 55.0;
     private const double MaxFrequency = 3520.0;
+    private const double AbsoluteSilenceFloor = 1e-7;
 
     private readonly FingerprinterOptions _options;
     private readonly int[] _chromaOfBin;
@@ -108,6 +116,7 @@ public sealed class ChromaFingerprinter : IFingerprinter
         var frameCount = 1 + ((pcm.Length - n) / hop);
         var chroma = new double[frameCount][];
         var bands = new double[frameCount][];
+        var rms = new double[frameCount];
         var silent = new bool[frameCount];
         var re = new double[n];
         var im = new double[n];
@@ -124,7 +133,7 @@ public sealed class ChromaFingerprinter : IFingerprinter
                 im[i] = 0;
             }
 
-            silent[f] = Math.Sqrt(energy / n) < _options.SilenceRms;
+            rms[f] = Math.Sqrt(energy / n);
             Fft.Transform(re, im);
 
             var c = new double[ChromaBins];
@@ -151,6 +160,12 @@ public sealed class ChromaFingerprinter : IFingerprinter
 
             chroma[f] = c;
             bands[f] = e;
+        }
+
+        var gate = SilenceGate(rms);
+        for (var f = 0; f < frameCount; f++)
+        {
+            silent[f] = rms[f] < gate;
         }
 
         var hashes = new uint[frameCount];
@@ -196,6 +211,29 @@ public sealed class ChromaFingerprinter : IFingerprinter
         }
 
         return new Fingerprint(hashes, frameSeconds, audio.DurationSeconds);
+    }
+
+    /// <summary>
+    /// Returns the frame RMS below which a frame counts as silence. This is <see cref="FingerprinterOptions.SilenceRms"/>
+    /// unless the file is quieter than that, in which case it is <see cref="FingerprinterOptions.RelativeSilence"/>
+    /// times the 95th-percentile RMS of the non-zero frames, floored at <see cref="AbsoluteSilenceFloor"/>.
+    /// </summary>
+    private double SilenceGate(double[] rms)
+    {
+        if (_options.RelativeSilence <= 0)
+        {
+            return _options.SilenceRms;
+        }
+
+        double reference = 0;
+        var audible = rms.Where(v => v > 0).ToArray();
+        if (audible.Length > 0)
+        {
+            Array.Sort(audible);
+            reference = audible[Math.Min(audible.Length - 1, (int)(0.95 * audible.Length))];
+        }
+
+        return Math.Max(AbsoluteSilenceFloor, Math.Min(_options.SilenceRms, reference * _options.RelativeSilence));
     }
 
     internal static uint HashFrame(double[] chroma, double[] bands)
