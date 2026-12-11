@@ -153,23 +153,35 @@ public sealed class Matcher
     /// Scores the alignment where <paramref name="query"/>[i] lines up with <paramref name="stored"/>[i + offset].
     /// The result is the number of agreeing audible frames divided by the audible length of the shorter fingerprint,
     /// so a trimmed copy still scores close to 1 against its full original.
+    /// Returns 0 when the shifted fingerprints do not overlap or when either side has no audible frames.
     /// </summary>
+    /// <param name="maxBitErrors">Largest number of differing bits, in [0, 32], for two frames to agree.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBitErrors"/> is outside [0, 32].</exception>
     public static double Score(IReadOnlyList<uint> query, IReadOnlyList<uint> stored, int offset, int maxBitErrors)
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(stored);
-        var audibleQuery = query.Count(h => h != 0);
-        var audibleStored = stored.Count(h => h != 0);
-        var denominator = Math.Min(audibleQuery, audibleStored);
+        if (maxBitErrors is < 0 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxBitErrors), maxBitErrors, "must be between 0 and 32.");
+        }
+
+        // Computed in long so that offset = int.MinValue cannot overflow when negated.
+        var start = Math.Max(0L, -(long)offset);
+        var end = Math.Min((long)query.Count, (long)stored.Count - offset);
+        if (end <= start)
+        {
+            return 0;
+        }
+
+        var denominator = Math.Min(CountAudible(query), CountAudible(stored));
         if (denominator == 0)
         {
             return 0;
         }
 
         var agree = 0;
-        var start = Math.Max(0, -offset);
-        var end = Math.Min(query.Count, stored.Count - offset);
-        for (var i = start; i < end; i++)
+        for (var i = (int)start; i < (int)end; i++)
         {
             var a = query[i];
             var b = stored[i + offset];
@@ -185,5 +197,19 @@ public sealed class Matcher
         }
 
         return Math.Min(1.0, (double)agree / denominator);
+    }
+
+    private static int CountAudible(IReadOnlyList<uint> hashes)
+    {
+        var count = 0;
+        for (var i = 0; i < hashes.Count; i++)
+        {
+            if (hashes[i] != 0)
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 }
