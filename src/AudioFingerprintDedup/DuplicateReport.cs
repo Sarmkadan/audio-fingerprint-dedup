@@ -31,6 +31,9 @@ public sealed class DuplicateReport
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        // Output goes to files or terminals, never into HTML, so keep non-ASCII paths readable.
+        // Quotes, backslashes and control characters are still escaped.
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
     /// <summary>Creates a report.</summary>
