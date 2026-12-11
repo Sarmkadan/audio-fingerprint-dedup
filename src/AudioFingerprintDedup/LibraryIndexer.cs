@@ -74,9 +74,11 @@ public sealed class LibraryIndexer
                         break;
                 }
             }
-            catch (Exception ex) when (ex is AudioFormatException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (!IsFatal(ex))
             {
-                failed.Add($"{path}: {ex.Message}");
+                failed.Add(ex is AudioFormatException or IOException or UnauthorizedAccessException
+                    ? $"{path}: {ex.Message}"
+                    : $"{path}: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
@@ -98,6 +100,9 @@ public sealed class LibraryIndexer
 
     /// <summary>Indexes a single file, reusing the stored fingerprint when the file is unchanged.</summary>
     public IndexOutcome IndexFile(string path) => IndexFileCore(path, null);
+
+    /// <summary>Exceptions that must abort the run instead of being recorded as a per-file failure.</summary>
+    private static bool IsFatal(Exception ex) => ex is OutOfMemoryException or OperationCanceledException;
 
     /// <param name="failed">When not null, decoder warnings for a freshly decoded file are appended here as "path: warning".</param>
     private IndexOutcome IndexFileCore(string path, List<string>? failed)
