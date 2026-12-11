@@ -48,17 +48,47 @@ public sealed class SqliteFingerprintStore : IFingerprintStore, IDisposable
     /// <summary>
     /// Opens (or creates) a store in a database file.
     /// </summary>
-    /// <param name="path">Path of the database file; created when missing.</param>
+    /// <param name="path">Path of the database file; created when missing. Must not be null or whitespace.</param>
     /// <param name="fingerprinterOptions">See the connection-string constructor.</param>
     /// <param name="busyTimeoutMilliseconds">See the connection-string constructor.</param>
+    /// <exception cref="ArgumentException"><paramref name="path"/> is null, empty or whitespace.</exception>
+    /// <exception cref="IOException">The file exists but is not a SQLite database usable as an afdedup store.</exception>
     public static SqliteFingerprintStore OpenFile(
         string path,
         FingerprinterOptions? fingerprinterOptions = null,
-        int busyTimeoutMilliseconds = DefaultBusyTimeoutMilliseconds) =>
-        new(
-            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
-            fingerprinterOptions,
-            busyTimeoutMilliseconds);
+        int busyTimeoutMilliseconds = DefaultBusyTimeoutMilliseconds)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        try
+        {
+            return new(
+                new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                fingerprinterOptions,
+                busyTimeoutMilliseconds);
+        }
+        catch (SqliteException ex)
+        {
+            throw new IOException($"'{Path.GetFullPath(path)}' is not a usable afdedup database: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Opens an existing store in a database file without creating it.
+    /// </summary>
+    /// <param name="path">Path of an existing database file. Must not be null or whitespace.</param>
+    /// <exception cref="ArgumentException"><paramref name="path"/> is null, empty or whitespace.</exception>
+    /// <exception cref="FileNotFoundException">No file exists at <paramref name="path"/>; nothing is created.</exception>
+    /// <exception cref="IOException">The file exists but is not a SQLite database usable as an afdedup store.</exception>
+    public static SqliteFingerprintStore OpenExistingFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException($"Fingerprint database not found: {Path.GetFullPath(path)}. Run 'afdedup index' first.");
+        }
+
+        return OpenFile(path);
+    }
 
     /// <summary>Creates a private in-memory store that lives as long as the instance.</summary>
     public static SqliteFingerprintStore OpenInMemory() => new("Data Source=:memory:");

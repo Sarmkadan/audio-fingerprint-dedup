@@ -59,7 +59,7 @@ public static class CliApp
     private static int RunIndex(ParsedArgs args, TextWriter stdout, TextWriter stderr)
     {
         var dir = args.Positional.Count == 1 ? args.Positional[0] : throw new ArgumentException("index expects exactly one directory.");
-        using var store = OpenStore(args);
+        using var store = OpenStore(args, mustExist: false);
         var indexer = new LibraryIndexer(store, CreateDecoder(args), new ChromaFingerprinter());
         var summary = indexer.Index(dir, removeMissing: !args.Flags.Contains("keep-missing"));
         stdout.WriteLine(
@@ -86,7 +86,7 @@ public static class CliApp
             throw new ArgumentException("--format must be json or csv.");
         }
 
-        using var store = OpenStore(args);
+        using var store = OpenStore(args, mustExist: true);
         var report = DuplicateReport.Build(store, new Matcher(store), threshold);
         var text = format == "json" ? report.ToJson() + "\n" : report.ToCsv();
         if (args.Options.TryGetValue("output", out var output))
@@ -106,7 +106,7 @@ public static class CliApp
     {
         var file = args.Positional.Count == 1 ? args.Positional[0] : throw new ArgumentException("match expects exactly one file.");
         var threshold = args.GetDouble("threshold", 0.5);
-        using var store = OpenStore(args);
+        using var store = OpenStore(args, mustExist: true);
         var audio = CreateDecoder(args).DecodeFile(file);
         var fingerprint = new ChromaFingerprinter().Compute(audio);
         var self = store.GetFile(Path.GetFullPath(file));
@@ -127,12 +127,15 @@ public static class CliApp
         return 0;
     }
 
-    private static SqliteFingerprintStore OpenStore(ParsedArgs args)
+    private static SqliteFingerprintStore OpenStore(ParsedArgs args, bool mustExist)
     {
+        var env = Environment.GetEnvironmentVariable("AFDEDUP_DB");
         var path = args.Options.GetValueOrDefault("db")
-            ?? Environment.GetEnvironmentVariable("AFDEDUP_DB")
+            ?? (string.IsNullOrWhiteSpace(env) ? null : env)
             ?? DefaultDatabase;
-        return SqliteFingerprintStore.OpenFile(path);
+        return mustExist
+            ? SqliteFingerprintStore.OpenExistingFile(path)
+            : SqliteFingerprintStore.OpenFile(path);
     }
 
     private static AudioDecoder CreateDecoder(ParsedArgs args)
