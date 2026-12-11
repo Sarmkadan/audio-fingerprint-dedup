@@ -40,22 +40,30 @@ public sealed class Matcher
     private readonly MatcherOptions _options;
 
     /// <summary>Creates a matcher over a store.</summary>
+    /// <exception cref="ArgumentException">A property of <paramref name="options"/> is out of its allowed range.</exception>
     public Matcher(IFingerprintStore store, MatcherOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
         _options = options ?? new MatcherOptions();
+        ValidateOptions(_options);
     }
 
     /// <summary>
     /// Finds indexed files matching the query with at least <paramref name="minConfidence"/>, best first.
     /// </summary>
     /// <param name="query">Query fingerprint.</param>
-    /// <param name="minConfidence">Minimum confidence to report.</param>
+    /// <param name="minConfidence">Minimum confidence to report, in [0, 1]. NaN is rejected.</param>
     /// <param name="excludeFileId">Optional file id to skip (the query itself when it is indexed).</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="minConfidence"/> is NaN or outside [0, 1].</exception>
     public IReadOnlyList<MatchResult> Match(Fingerprint query, double minConfidence = 0.5, long? excludeFileId = null)
     {
         ArgumentNullException.ThrowIfNull(query);
+        if (double.IsNaN(minConfidence) || minConfidence < 0 || minConfidence > 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(minConfidence), minConfidence, "must be a number between 0 and 1.");
+        }
+
         var hits = _store.Lookup(query.Hashes);
         var results = new List<MatchResult>();
 
@@ -116,6 +124,29 @@ public sealed class Matcher
         }
 
         return results.OrderByDescending(r => r.Confidence).ThenBy(r => r.File.Path, StringComparer.Ordinal).ToList();
+    }
+
+    private static void ValidateOptions(MatcherOptions options)
+    {
+        if (options.MinMatchingHashes < 1)
+        {
+            throw new ArgumentException($"{nameof(MatcherOptions.MinMatchingHashes)} must be at least 1.", nameof(options));
+        }
+
+        if (options.MaxBitErrors is < 0 or > 32)
+        {
+            throw new ArgumentException($"{nameof(MatcherOptions.MaxBitErrors)} must be between 0 and 32.", nameof(options));
+        }
+
+        if (options.PeaksToRefine < 1)
+        {
+            throw new ArgumentException($"{nameof(MatcherOptions.PeaksToRefine)} must be at least 1.", nameof(options));
+        }
+
+        if (options.RefineRadius < 0)
+        {
+            throw new ArgumentException($"{nameof(MatcherOptions.RefineRadius)} must be at least 0.", nameof(options));
+        }
     }
 
     /// <summary>

@@ -249,9 +249,9 @@ public static class CliApp
                 return fallback;
             }
 
-            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || value < 0 || value > 1)
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value) || value < 0 || value > 1)
             {
-                throw new ArgumentException($"--{name} must be a number between 0 and 1.");
+                throw new ArgumentException($"--{name} must be a number between 0 and 1 (got '{raw}').");
             }
 
             return value;
