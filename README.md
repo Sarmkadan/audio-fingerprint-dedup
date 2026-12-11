@@ -29,8 +29,32 @@ need network access and only know commercial releases. This tool runs fully offl
    table. Re-indexing skips files whose size and mtime are unchanged and only refreshes the stat when the SHA-256
    is unchanged.
 5. **Match** - exact key hits vote in an offset histogram per candidate file; the strongest offsets are verified frame
-   by frame (up to 6 differing bits allowed). Confidence is the share of audible frames of the shorter file that agree,
-   so a trimmed excerpt scores close to 1.0 against its source.
+   by frame (up to 4 differing bits allowed). Confidence is the share of audible frames of the shorter file that agree,
+   so a trimmed excerpt scores close to 1.0 against its source. A frame counts as agreeing if it agrees under any of
+   the refined offsets, so a copy with a silence gap inserted still scores close to 1.0; the reported offset is the
+   single best one, i.e. the first segment.
+
+## Matching tuning
+
+Decisions taken while adding `MatcherRobustnessTests`. Numbers are from the synthetic signals in that suite.
+
+- **`MaxBitErrors` 6 -> 4.** With per-peak alignments the score of two unrelated songs in the same key and tempo
+  (same note inventory, different order) rose to 0.58 at 6 bits, which is above the 0.5 limit. Measured: 0.71 (8 bits),
+  0.58 (6), 0.53 (5), 0.40 (4), 0.40 (3). Four bits keeps the same-key case below 0.5 with some margin while true copies
+  still score high: about 0.99 with a 2 s silence gap, 1.00 low-passed at 3 kHz and 1.00 at +6 dB with clipping
+  (single measurements). Trims at 0, 100, 511 and 777 samples are asserted to score above 0.8 each, with a spread
+  below 0.1. The margin on the same-key case is only about 0.1, so a library full of very similar music may still
+  see some false positives at the default threshold.
+- **Silence gaps are handled by multi-alignment scoring, not a larger offset search.** A single offset can only cover
+  one segment, so a 2 s gap in the middle of a 30 s copy capped confidence at about 0.52. Scoring each refined peak as
+  its own alignment restores it to about 0.99 with no change to the reported offset.
+- **Trim offsets are frame-quantised.** Offsets are reported in 1024-sample frames (about 93 ms). A trim that is not a
+  multiple of the hop is still located within 0.1 s; the 777-sample case is reported one frame early at 6 bits and
+  correctly at 4 bits.
+- **Minimum usable length.** A query needs at least four analysis frames (7168 samples, about 0.65 s at 11025 Hz) to
+  produce the four exact hash hits required to vote. Excerpts of 1 s and 2 s match a 60 s song at the correct offset;
+  a 0.5 s excerpt yields no candidate.
+- **Silent files** (all zeros, or dither at 1e-8) produce no audible frames and never appear as candidates.
 
 ## Install
 

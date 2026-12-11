@@ -21,7 +21,7 @@ public sealed record MatcherOptions
     public int MinMatchingHashes { get; init; } = 4;
 
     /// <summary>Gets the maximum number of differing bits for two frame hashes to count as agreeing.</summary>
-    public int MaxBitErrors { get; init; } = 6;
+    public int MaxBitErrors { get; init; } = 4;
 
     /// <summary>Gets how many of the strongest histogram peaks per file are refined.</summary>
     public int PeaksToRefine { get; init; } = 3;
@@ -102,12 +102,21 @@ public sealed class Matcher
             var bestScore = -1.0;
             var bestOffset = 0;
             var bestVotes = 0;
+            var segmentOffsets = new List<int>(peaks.Count);
             foreach (var peak in peaks)
             {
+                var peakScore = -1.0;
+                var peakOffset = peak.Key;
                 for (var d = -_options.RefineRadius; d <= _options.RefineRadius; d++)
                 {
                     var offset = peak.Key + d;
                     var score = Score(query.Hashes, stored.Hashes, offset, _options.MaxBitErrors);
+                    if (score > peakScore)
+                    {
+                        peakScore = score;
+                        peakOffset = offset;
+                    }
+
                     if (score > bestScore)
                     {
                         bestScore = score;
@@ -115,11 +124,17 @@ public sealed class Matcher
                         bestVotes = histogram.GetValueOrDefault(offset);
                     }
                 }
+
+                segmentOffsets.Add(peakOffset);
             }
 
-            if (bestScore >= minConfidence)
+            // One global offset cannot follow an edit that shifts the timeline, such as a silence gap inserted
+            // into a copy. Each refined peak is a separate alignment, so a frame counts as agreeing when it agrees
+            // under any of them. The reported offset stays the single best one.
+            var confidence = ScoreAlignments(query.Hashes, stored.Hashes, segmentOffsets, _options.MaxBitErrors);
+            if (confidence >= minConfidence)
             {
-                results.Add(new MatchResult(record, bestScore, bestOffset, bestOffset * query.FrameSeconds, bestVotes));
+                results.Add(new MatchResult(record, confidence, bestOffset, bestOffset * query.FrameSeconds, bestVotes));
             }
         }
 
@@ -193,6 +208,47 @@ public sealed class Matcher
             if (BitOperations.PopCount(a ^ b) <= maxBitErrors)
             {
                 agree++;
+            }
+        }
+
+        return Math.Min(1.0, (double)agree / denominator);
+    }
+
+    /// <summary>
+    /// Like <see cref="Score"/> but a query frame agrees when it agrees with the stored frame under at least one of
+    /// <paramref name="offsets"/>. Uses the same denominator, so the result is in [0, 1] and never below the score of
+    /// any single offset in the list.
+    /// </summary>
+    private static double ScoreAlignments(uint[] query, uint[] stored, IReadOnlyList<int> offsets, int maxBitErrors)
+    {
+        var denominator = Math.Min(CountAudible(query), CountAudible(stored));
+        if (denominator == 0)
+        {
+            return 0;
+        }
+
+        var agree = 0;
+        for (var i = 0; i < query.Length; i++)
+        {
+            var a = query[i];
+            if (a == 0)
+            {
+                continue;
+            }
+
+            foreach (var offset in offsets)
+            {
+                var j = (long)i + offset;
+                if (j < 0 || j >= stored.Length || stored[(int)j] == 0)
+                {
+                    continue;
+                }
+
+                if (BitOperations.PopCount(a ^ stored[(int)j]) <= maxBitErrors)
+                {
+                    agree++;
+                    break;
+                }
             }
         }
 
