@@ -96,7 +96,7 @@ public sealed class ChromaFingerprinter : IFingerprinter
     public Fingerprint Compute(PcmAudio audio)
     {
         ArgumentNullException.ThrowIfNull(audio);
-        var pcm = Resampler.Resample(audio, TargetSampleRate).Samples;
+        var pcm = Resampler.Resample(ReplaceNonFinite(audio), TargetSampleRate).Samples;
         var n = _options.FrameSize;
         var hop = _options.HopSize;
         var frameSeconds = (double)hop / TargetSampleRate;
@@ -224,6 +224,41 @@ public sealed class ChromaFingerprinter : IFingerprinter
         }
 
         return hash;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="audio"/> unchanged when all samples are finite; otherwise returns a copy in which
+    /// NaN and infinite samples are replaced by zero, so they read as silence instead of poisoning the spectrum.
+    /// The caller's sample array is never modified.
+    /// </summary>
+    private static PcmAudio ReplaceNonFinite(PcmAudio audio)
+    {
+        var samples = audio.Samples;
+        var firstBad = -1;
+        for (var i = 0; i < samples.Length; i++)
+        {
+            if (!float.IsFinite(samples[i]))
+            {
+                firstBad = i;
+                break;
+            }
+        }
+
+        if (firstBad < 0)
+        {
+            return audio;
+        }
+
+        var copy = (float[])samples.Clone();
+        for (var i = firstBad; i < copy.Length; i++)
+        {
+            if (!float.IsFinite(copy[i]))
+            {
+                copy[i] = 0f;
+            }
+        }
+
+        return audio with { Samples = copy };
     }
 
     private static void Normalize(double[] values)
