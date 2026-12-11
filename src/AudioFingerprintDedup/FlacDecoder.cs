@@ -25,7 +25,9 @@ public sealed class FlacDecoder : IPcmDecoder
 
         var info = ReadMetadata(data, out var position);
         var reader = new FlacBitReader(data, position);
-        var output = new List<float>(info.TotalSamples > 0 ? (int)Math.Min(info.TotalSamples, int.MaxValue / 2) : 1 << 16);
+        // STREAMINFO's total is untrusted, so the initial capacity is bounded by input size; the list still grows as needed.
+        var capacityHint = info.TotalSamples > 0 ? Math.Min(info.TotalSamples, (long)data.Length * 8) : 1 << 16;
+        var output = new List<float>((int)Math.Min(capacityHint, 1 << 24));
         var warnings = new List<string>();
         using var md5 = info.Md5 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         var frames = 0;
@@ -166,6 +168,16 @@ public sealed class FlacDecoder : IPcmDecoder
                 var channels = (int)r.ReadBits(3) + 1;
                 var bps = (int)r.ReadBits(5) + 1;
                 var total = ((long)r.ReadBits(4) << 32) | r.ReadBits(32);
+                if (sampleRate == 0)
+                {
+                    throw new AudioFormatException("FLAC STREAMINFO declares a zero sample rate.");
+                }
+
+                if (bps < 4)
+                {
+                    throw new AudioFormatException($"Unsupported FLAC bits per sample {bps}.");
+                }
+
                 // All-zero MD5 means the encoder did not write a signature.
                 var md5 = data[(position + 18)..(position + 34)];
                 info = new StreamInfo(sampleRate, channels, bps, total, md5.Any(b => b != 0) ? md5 : null);
@@ -313,10 +325,15 @@ public sealed class FlacDecoder : IPcmDecoder
         var wasted = 0;
         if (reader.ReadBits(1) == 1)
         {
-            wasted = (int)reader.ReadUnary() + 1;
+            wasted = (int)Math.Min(reader.ReadUnary(), 64u) + 1;
         }
 
         bps -= wasted;
+        if (bps is < 1 or > 32)
+        {
+            throw new AudioFormatException($"Unsupported FLAC sample width {bps}.");
+        }
+
         var samples = new long[blockSize];
 
         if (type == 0)
