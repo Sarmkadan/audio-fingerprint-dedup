@@ -18,12 +18,13 @@ public sealed class FlacDecoder : IPcmDecoder
         stream.CopyTo(buffer);
         var data = buffer.ToArray();
 
-        if (data.Length < 8 || data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C')
+        var offset = SkipId3v2(data);
+        if (data.Length < offset + 8 || data[offset] != 'f' || data[offset + 1] != 'L' || data[offset + 2] != 'a' || data[offset + 3] != 'C')
         {
             throw new AudioFormatException("Not a FLAC stream.");
         }
 
-        var info = ReadMetadata(data, out var position);
+        var info = ReadMetadata(data, offset + 4, out var position);
         var reader = new FlacBitReader(data, position);
         // STREAMINFO's total is untrusted, so the initial capacity is bounded by input size; the list still grows as needed.
         var capacityHint = info.TotalSamples > 0 ? Math.Min(info.TotalSamples, (long)data.Length * 8) : 1 << 16;
@@ -131,9 +132,40 @@ public sealed class FlacDecoder : IPcmDecoder
         md5.AppendData(buffer);
     }
 
-    private static StreamInfo ReadMetadata(byte[] data, out int position)
+    /// <summary>
+    /// Returns the offset just past a leading ID3v2 tag, or 0 when the stream does not start with one.
+    /// </summary>
+    private static int SkipId3v2(byte[] data)
     {
-        position = 4;
+        if (data.Length < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3')
+        {
+            return 0;
+        }
+
+        // Each size byte is a syncsafe integer; a set high bit means this is not a real ID3v2 header.
+        if (data[6] >= 0x80 || data[7] >= 0x80 || data[8] >= 0x80 || data[9] >= 0x80)
+        {
+            return 0;
+        }
+
+        var size = (data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9];
+        var offset = 10 + size;
+        if ((data[5] & 0x10) != 0)
+        {
+            offset += 10;
+        }
+
+        if (offset > data.Length - 4)
+        {
+            throw new AudioFormatException("Truncated ID3v2 tag.");
+        }
+
+        return offset;
+    }
+
+    private static StreamInfo ReadMetadata(byte[] data, int start, out int position)
+    {
+        position = start;
         StreamInfo? info = null;
         var last = false;
         while (!last)
