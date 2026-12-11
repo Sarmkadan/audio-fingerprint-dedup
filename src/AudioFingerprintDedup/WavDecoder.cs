@@ -17,6 +17,7 @@ public sealed class WavDecoder : IPcmDecoder
     private const uint SizeUnknown = 0xFFFFFFFF;
     private const int BlockBytes = 64 * 1024;
     private const int UnknownLengthCapacityFrames = 1 << 20;
+    private const uint MaxFmtChunkBytes = 64 * 1024;
 
     /// <inheritdoc />
     public bool CanDecode(string path) =>
@@ -36,7 +37,7 @@ public sealed class WavDecoder : IPcmDecoder
             throw new AudioFormatException("Not a RIFF file.");
         }
 
-        reader.ReadUInt32();
+        ReadHeaderUInt32(reader);
         if (!TryReadTag(stream, tag) || !tag.SequenceEqual("WAVE"u8))
         {
             throw new AudioFormatException("RIFF file is not WAVE.");
@@ -50,9 +51,14 @@ public sealed class WavDecoder : IPcmDecoder
 
         while (TryReadTag(stream, tag))
         {
-            var size = reader.ReadUInt32();
+            var size = ReadHeaderUInt32(reader);
             if (tag.SequenceEqual("fmt "u8))
             {
+                if (size > MaxFmtChunkBytes)
+                {
+                    throw new AudioFormatException("fmt chunk too large.");
+                }
+
                 var fmt = ReadExact(reader, size);
                 if (fmt.Length < 16)
                 {
@@ -98,7 +104,7 @@ public sealed class WavDecoder : IPcmDecoder
             }
             else
             {
-                Skip(reader, size);
+                Skip(stream, size);
             }
 
             if ((size & 1) == 1 && (!stream.CanSeek || stream.Position < stream.Length))
@@ -273,9 +279,27 @@ public sealed class WavDecoder : IPcmDecoder
 
     private static bool TryReadTag(Stream stream, Span<byte> tag) => stream.ReadAtLeast(tag, 4, throwOnEndOfStream: false) == 4;
 
+    private static uint ReadHeaderUInt32(BinaryReader reader)
+    {
+        try
+        {
+            return reader.ReadUInt32();
+        }
+        catch (EndOfStreamException)
+        {
+            throw new AudioFormatException("Unexpected end of WAVE stream.");
+        }
+    }
+
     private static byte[] ReadExact(BinaryReader reader, uint size)
     {
-        var bytes = reader.ReadBytes(checked((int)size));
+        var stream = reader.BaseStream;
+        if (size > int.MaxValue || (stream.CanSeek && size > Math.Max(0, stream.Length - stream.Position)))
+        {
+            throw new AudioFormatException("Unexpected end of WAVE stream.");
+        }
+
+        var bytes = reader.ReadBytes((int)size);
         if (bytes.Length != size)
         {
             throw new AudioFormatException("Unexpected end of WAVE stream.");
@@ -284,15 +308,25 @@ public sealed class WavDecoder : IPcmDecoder
         return bytes;
     }
 
-    private static void Skip(BinaryReader reader, uint size)
+    private static void Skip(Stream stream, uint size)
     {
-        if (reader.BaseStream.CanSeek)
+        if (stream.CanSeek)
         {
-            reader.BaseStream.Seek(size, SeekOrigin.Current);
+            stream.Seek(size, SeekOrigin.Current);
+            return;
         }
-        else
+
+        var block = new byte[(int)Math.Min(size, (uint)BlockBytes)];
+        var remaining = size;
+        while (remaining > 0)
         {
-            ReadExact(reader, size);
+            var want = (int)Math.Min(remaining, (uint)block.Length);
+            if (stream.ReadAtLeast(block.AsSpan(0, want), want, throwOnEndOfStream: false) < want)
+            {
+                throw new AudioFormatException("Unexpected end of WAVE stream.");
+            }
+
+            remaining -= (uint)want;
         }
     }
 }
